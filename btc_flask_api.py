@@ -31,6 +31,9 @@ class BTCDataCollector:
         self.last_update_time = None
         self.ws = None
         self.ws_thread = None
+        self.polling_thread = None
+        self.use_polling = False  # Flag to use REST API polling instead of WebSocket
+        self.ws_failures = 0  # Count WebSocket failures
         self.running = False
         self.lock = threading.Lock()
         
@@ -146,15 +149,24 @@ class BTCDataCollector:
     def on_error(self, ws, error):
         """Handle WebSocket errors."""
         logger.error(f"WebSocket error: {error}")
+        self.ws_failures += 1
+        
+        # After 3 failures, switch to polling mode
+        if self.ws_failures >= 3 and not self.use_polling:
+            logger.warning("Multiple WebSocket failures detected. Switching to REST API polling mode.")
+            self.use_polling = True
+            self.ws.close()
+            self.start_polling()
     
     def on_close(self, ws, close_status_code, close_msg):
         """Handle WebSocket close."""
         logger.warning("WebSocket connection closed")
-        if self.running:
-            # Attempt to reconnect
+        if self.running and not self.use_polling:
+            # Attempt to reconnect only if not using polling
             logger.info("Attempting to reconnect in 5 seconds...")
             time.sleep(5)
-            self.start_stream()
+            if not self.use_polling:
+                self.start_stream()
     
     def on_open(self, ws):
         """Handle WebSocket open."""
@@ -182,10 +194,82 @@ class BTCDataCollector:
             
         except Exception as e:
             logger.error(f"Error starting WebSocket stream: {e}")
-            if self.running:
+            self.ws_failures += 1
+            if self.ws_failures >= 3 and not self.use_polling:
+                logger.warning("Multiple WebSocket failures. Switching to REST API polling.")
+                self.use_polling = True
+                self.start_polling()
+            elif self.running and not self.use_polling:
                 logger.info("Attempting to reconnect in 5 seconds...")
                 time.sleep(5)
-                self.start_stream()
+                if not self.use_polling:
+                    self.start_stream()
+    
+    def update_from_rest_api(self):
+        """Update data from REST API (polling fallback)."""
+        try:
+            # Get the latest candle
+            url = "https://api.binance.com/api/v3/klines"
+            params = {
+                'symbol': 'BTCUSDT',
+                'interval': '1m',
+                'limit': 2  # Get last 2 candles to check for new minute
+            }
+            
+            response = requests.get(url, params=params, timeout=5)
+            response.raise_for_status()
+            data = response.json()
+            
+            with self.lock:
+                for kline in data:
+                    timestamp_ms = kline[0]
+                    close_price = float(kline[4])
+                    timestamp = datetime.fromtimestamp(timestamp_ms / 1000)
+                    
+                    # Only add if it's a new candle (not already in our data)
+                    is_new = True
+                    for existing in self.last_60_minutes:
+                        if existing['timestamp'] == timestamp:
+                            is_new = False
+                            break
+                    
+                    if is_new:
+                        self.last_60_minutes.append({
+                            'timestamp': timestamp,
+                            'price': close_price
+                        })
+                        self.current_price = close_price
+                        self.last_update_time = timestamp
+                        
+                        # Update current hour top price if this candle is at XX:00
+                        if timestamp.minute == 0:
+                            self.current_hour_top_price = close_price
+                            self.current_hour_top_price_time = timestamp
+                        
+                        logger.debug(f"Updated via REST API: {timestamp} - Price: {close_price}")
+        
+        except Exception as e:
+            logger.error(f"Error updating from REST API: {e}")
+    
+    def polling_loop(self):
+        """Poll REST API every minute."""
+        logger.info("Starting REST API polling mode (fallback)")
+        while self.running:
+            try:
+                self.update_from_rest_api()
+                time.sleep(60)  # Poll every minute
+            except Exception as e:
+                logger.error(f"Error in polling loop: {e}")
+                time.sleep(60)
+    
+    def start_polling(self):
+        """Start REST API polling thread."""
+        if self.polling_thread and self.polling_thread.is_alive():
+            return
+        
+        self.polling_thread = threading.Thread(target=self.polling_loop, daemon=True)
+        self.polling_thread.start()
+        logger.info("REST API polling started")
     
     def start(self):
         """Start the data collector."""
@@ -202,9 +286,21 @@ class BTCDataCollector:
         init_thread = threading.Thread(target=load_init_data, daemon=True)
         init_thread.start()
         
-        # Start WebSocket stream in a separate thread
-        self.ws_thread = threading.Thread(target=self.start_stream, daemon=True)
-        self.ws_thread.start()
+        # Wait a moment for initial data to load
+        time.sleep(2)
+        
+        # Check if we should use polling mode (environment variable or after failures)
+        if os.environ.get('USE_REST_POLLING', '').lower() == 'true':
+            self.use_polling = True
+            logger.info("REST API polling mode enabled via environment variable")
+        
+        if self.use_polling:
+            # Start REST API polling
+            self.start_polling()
+        else:
+            # Start WebSocket stream in a separate thread
+            self.ws_thread = threading.Thread(target=self.start_stream, daemon=True)
+            self.ws_thread.start()
         
         logger.info("BTC Data Collector started")
     
